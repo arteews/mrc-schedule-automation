@@ -64,6 +64,16 @@ def _ocr(image: Image.Image, psm: int = 6) -> str:
     return pytesseract.image_to_string(image, lang="rus+eng", config=f"--psm {psm}").strip()
 
 
+def _cell_text(image: Image.Image, text_layer: str) -> str:
+    """Prefer embedded text; OCR is a fallback for scans or broken font mappings."""
+    text = text_layer.strip()
+    invalid = (re.search(r"\(cid:\d+\)", text, re.I)
+               or any(char == "\ufffd" or "\ue000" <= char <= "\uf8ff" for char in text))
+    if text and not invalid and re.search(r"[A-Za-zА-Яа-яЁё]", text):
+        return text
+    return _ocr(image)
+
+
 def _render_page(data: bytes, page_number: int, dpi: int = 240) -> Image.Image:
     return convert_from_bytes(data, dpi=dpi, first_page=page_number, last_page=page_number)[0]
 
@@ -200,8 +210,8 @@ def _parse_row(page, image: Image.Image, top: float, bottom: float, columns: lis
             half = 1 if (a + b) / 2 < midpoint else 2
         cell_top, cell_bottom = _cell_vertical_span(page, a, b, top, bottom)
         cell = _crop(image, page, a, cell_top, b, cell_bottom)
-        raw = _ocr(cell)
         text_layer = page.crop((a, cell_top, b, cell_bottom)).extract_text() or ""
+        raw = _cell_text(cell, text_layer)
         lesson = _parse_lesson(raw, first, last, half, text_layer)
         if lesson:
             lessons.append(lesson)
