@@ -7,7 +7,7 @@ import bisect
 import os
 import re
 from dataclasses import asdict, dataclass
-from datetime import date
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import pdfplumber
@@ -26,6 +26,10 @@ PERIODS = [
     ("19:20", "21:00"),
 ]
 GROUP = os.getenv("SCHEDULE_GROUP", "").strip()
+_SUBGROUP_SETTING = os.getenv("SCHEDULE_SUBGROUP", "").strip()
+if _SUBGROUP_SETTING not in ("", "1", "2"):
+    raise ValueError("SCHEDULE_SUBGROUP must be 1, 2 or empty")
+SUBGROUP = int(_SUBGROUP_SETTING) if _SUBGROUP_SETTING else None
 
 
 @dataclass
@@ -40,6 +44,7 @@ class Lesson:
     raw: str
     half: int | None = None
     explicit_time: bool = False
+    subgroup: int | None = None
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -160,16 +165,23 @@ def _clean_lines(raw: str) -> list[str]:
 
 
 TIME_RANGE = re.compile(r"(?<!\d)(\d{1,2})[:.](\d{2})\s*[-–—]\s*(\d{1,2})[:.](\d{2})(?!\d)")
+SUBGROUP_LABEL = re.compile(
+    r"(?:(?<!\d)([12])|\b(II|I))\s*(?:[-–—]?\s*(?:ая|ой|я|й))?\s*(?:под\s*групп[а-яё]*|п\s*/\s*г)\b"
+    r"|\bпод\s*групп[а-яё]*\s*([12])(?!\d)", re.I)
 
 
 def _parse_lesson(raw: str, first: int, last: int, half: int | None = None, time_hint: str = "") -> Lesson | None:
     lines = _clean_lines(raw)
     if not lines:
         return None
+    subgroup_match = SUBGROUP_LABEL.search(raw)
+    subgroup = None
+    if subgroup_match:
+        value = next(value for value in subgroup_match.groups() if value)
+        subgroup = {"I": 1, "II": 2}.get(value.upper()) if not value.isdigit() else int(value)
     time_match = TIME_RANGE.search(time_hint) or TIME_RANGE.search(raw)
     start, end = PERIODS[first - 1][0], PERIODS[last - 1][1]
     if half is not None:
-        from datetime import datetime, timedelta
         period_start = datetime.strptime(start, "%H:%M")
         if half == 1:
             end = (period_start + timedelta(minutes=45)).strftime("%H:%M")
@@ -179,6 +191,20 @@ def _parse_lesson(raw: str, first: int, last: int, half: int | None = None, time
         a, b, c, d = map(int, time_match.groups())
         start, end = f"{a:02d}:{b:02d}", f"{c:02d}:{d:02d}"
         lines = [x for x in lines if not TIME_RANGE.search(x)]
+        if subgroup is not None:
+            # Subgroup blocks can sit under unrelated columns; their written
+            # time determines the actual periods, not their location on paper.
+            overlapping = [index for index, (left, right) in enumerate(PERIODS, 1)
+                           if start < right and end > left]
+            if overlapping:
+                first, last = overlapping[0], overlapping[-1]
+                half = None
+                if first == last and "практик" not in raw.casefold():
+                    period_start = datetime.strptime(PERIODS[first - 1][0], "%H:%M")
+                    if end <= (period_start + timedelta(minutes=45)).strftime("%H:%M"):
+                        half = 1
+                    elif start >= (period_start + timedelta(minutes=55)).strftime("%H:%M"):
+                        half = 2
     # A room is normally the bottom line: 313, 418 415, 2к11 216, or с/з.
     room = ""
     if lines and re.search(r"\d|\bс/з\b|\bа/з\b|\bауд\b", lines[-1], re.I):
@@ -193,10 +219,11 @@ def _parse_lesson(raw: str, first: int, last: int, half: int | None = None, time
         subject = " ".join(lines).strip() or "Занятие"
     if re.sub(r"\W", "", subject.casefold()) == "информационныйчас":
         subject = "Информационный час"
-    return Lesson(first, last, start, end, subject, teacher, room, raw.strip(), half, bool(time_match))
+    return Lesson(first, last, start, end, subject, teacher, room, raw.strip(), half, bool(time_match), subgroup)
 
 
-def _parse_row(page, image: Image.Image, top: float, bottom: float, columns: list[float]) -> list[Lesson]:
+def _parse_row(page, image: Image.Image, top: float, bottom: float, columns: list[float],
+               subgroup: int | None = SUBGROUP) -> list[Lesson]:
     boundaries = _cell_boundaries(page, top, bottom, columns)
     lessons = []
     for a, b in zip(boundaries, boundaries[1:]):
@@ -213,9 +240,9 @@ def _parse_row(page, image: Image.Image, top: float, bottom: float, columns: lis
         text_layer = page.crop((a, cell_top, b, cell_bottom)).extract_text() or ""
         raw = _cell_text(cell, text_layer)
         lesson = _parse_lesson(raw, first, last, half, text_layer)
-        if lesson:
+        if lesson and (subgroup is None or lesson.subgroup in (None, subgroup)):
             lessons.append(lesson)
-    return _merge_practice(lessons)
+    return _merge_practice(sorted(lessons, key=lambda lesson: (lesson.start, lesson.end)))
 
 
 def _merge_practice(lessons: list[Lesson]) -> list[Lesson]:
@@ -233,9 +260,11 @@ def _merge_practice(lessons: list[Lesson]) -> list[Lesson]:
     return merged
 
 
-def parse_pdf(data: bytes, filename: str, group: str = GROUP) -> dict:
+def parse_pdf(data: bytes, filename: str, group: str = GROUP, subgroup: int | None = SUBGROUP) -> dict:
     if not group:
         raise ValueError("SCHEDULE_GROUP must be configured")
+    if subgroup not in (None, 1, 2):
+        raise ValueError("subgroup must be 1, 2 or None")
     day = schedule_date(filename)
     with pdfplumber.open(io.BytesIO(data)) as pdf:
         for index, page in enumerate(pdf.pages, start=1):
@@ -247,6 +276,6 @@ def parse_pdf(data: bytes, filename: str, group: str = GROUP) -> dict:
                 continue
             top, bottom = row
             columns = _column_edges(page)
-            lessons = _parse_row(page, image, top, bottom, columns)
+            lessons = _parse_row(page, image, top, bottom, columns, subgroup=subgroup)
             return {"date": day.isoformat(), "group": group, "page": index, "lessons": [x.to_dict() for x in lessons]}
     raise ValueError(f"Group {group} not found in PDF")
